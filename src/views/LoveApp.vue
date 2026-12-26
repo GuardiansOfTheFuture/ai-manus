@@ -53,7 +53,10 @@
           placeholder="输入您的情感问题..."
           rows="1"
         ></textarea>
-        <button class="send-btn" @click="sendMessage" :disabled="!inputMessage.trim() || isLoading">
+        <button v-if="isLoading" class="send-btn stop-btn" @click="stopGenerating">
+          停止生成
+        </button>
+        <button v-else class="send-btn" @click="sendMessage" :disabled="!inputMessage.trim()">
           发送
         </button>
       </div>
@@ -62,9 +65,9 @@
 </template>
 
 <script setup>
-import { ref, onMounted, nextTick } from 'vue'
+import { ref, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
-import api from '../utils/api'
+import { streamSse, friendlySseError } from '../utils/sse'
 
 const router = useRouter()
 const messagesContainer = ref(null)
@@ -81,7 +84,16 @@ const generateChatId = () => {
   return 'love_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9)
 }
 
+let abortController = null
+
+const stopGenerating = () => {
+  abortController?.abort()
+}
+
+onUnmounted(stopGenerating)
+
 const goHome = () => {
+  stopGenerating()
   router.push('/')
 }
 
@@ -111,60 +123,51 @@ const sendMessage = async () => {
   isLoading.value = true
   scrollToBottom()
 
+  const aiMsgIndex = messages.value.length
+  messages.value.push({
+    role: 'ai',
+    content: '',
+    thought: '',
+    thoughtExpanded: false,
+    time: new Date().toLocaleTimeString()
+  })
+  abortController = new AbortController()
+
   try {
-    const response = await fetch(`/api/ai/love_app/chat/sse?message=${encodeURIComponent(message)}&chatId=${chatId.value}`)
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder()
-    let aiMessage = ''
-    let thoughtMessage = ''
-
-    const aiMsgIndex = messages.value.length
-    messages.value.push({
-      role: 'ai',
-      content: '',
-      thought: '',
-      thoughtExpanded: false,
-      time: new Date().toLocaleTimeString()
-    })
-
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-
-      const chunk = decoder.decode(value)
-      // 处理SSE格式，移除data:前缀
-      const lines = chunk
-        .split('\n')
-        .map(line => line.replace(/^data:/, '').trim())
-        .filter(line => line)
-      
-      lines.forEach(line => {
-        if (line.includes('思考完成') || line.includes('Step ')) {
-          // 这是思考过程
-          thoughtMessage += line + '<br>'
-          messages.value[aiMsgIndex].thought = thoughtMessage
-        } else {
-          // 这是真正的回复
-          const processedLine = line
-            .replace(/\n/g, '<br>')
-            .replace(/^\s*•\s*/gm, '<span style="display: block; margin-left: 20px;">• </span>')
-            .replace(/^\s*✓\s*/gm, '<span style="display: block; margin-left: 20px;">✓ </span>')
-          aiMessage += processedLine
-          messages.value[aiMsgIndex].content = aiMessage
+    // streamSse 负责增量解析 SSE、HTTP 错误检查、空闲超时与取消；
+    // 这里只处理每条完整的 data 载荷，不再按网络 chunk 硬切行
+    await streamSse(
+      `/api/ai/love_app/chat/sse?message=${encodeURIComponent(message)}&chatId=${encodeURIComponent(chatId.value)}`,
+      {
+        signal: abortController.signal,
+        onData: (line) => {
+          if (!line) return
+          if (line.includes('思考完成') || line.includes('Step ')) {
+            messages.value[aiMsgIndex].thought += line + '<br>'
+          } else {
+            const processedLine = line
+              .replace(/\n/g, '<br>')
+              .replace(/^\s*•\s*/gm, '<span style="display: block; margin-left: 20px;">• </span>')
+              .replace(/^\s*✓\s*/gm, '<span style="display: block; margin-left: 20px;">✓ </span>')
+            messages.value[aiMsgIndex].content += processedLine
+          }
+          scrollToBottom()
         }
-      })
-      
-      scrollToBottom()
+      }
+    )
+    if (!messages.value[aiMsgIndex].content && !messages.value[aiMsgIndex].thought) {
+      messages.value[aiMsgIndex].content = '后端没有返回内容，请稍后重试。'
     }
   } catch (error) {
-    console.error('Error:', error)
-    messages.value.push({
-      role: 'ai',
-      content: '抱歉，发生了错误，请稍后重试。',
-      time: new Date().toLocaleTimeString()
-    })
+    // 用户主动停止不算错误：保留已生成内容，只补一句提示
+    const tip = friendlySseError(error)
+    messages.value[aiMsgIndex].content = messages.value[aiMsgIndex].content
+      ? `${messages.value[aiMsgIndex].content}<br><em>${tip}</em>`
+      : tip
   } finally {
     isLoading.value = false
+    abortController = null
+    scrollToBottom()
   }
 }
 </script>
@@ -401,6 +404,10 @@ const sendMessage = async () => {
 
 .send-btn:hover:not(:disabled) {
   transform: scale(1.05);
+}
+
+.stop-btn {
+  background: #757575;
 }
 
 .send-btn:disabled {

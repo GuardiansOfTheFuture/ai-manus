@@ -53,7 +53,10 @@
           placeholder="输入您的问题..."
           rows="1"
         ></textarea>
-        <button class="send-btn" @click="sendMessage" :disabled="!inputMessage.trim() || isLoading">
+        <button v-if="isLoading" class="send-btn stop-btn" @click="stopGenerating">
+          停止生成
+        </button>
+        <button v-else class="send-btn" @click="sendMessage" :disabled="!inputMessage.trim()">
           发送
         </button>
       </div>
@@ -62,7 +65,8 @@
 </template>
 
 <script setup>
-import { ref, onMounted, nextTick } from 'vue'
+import { ref, onMounted, onUnmounted, nextTick } from 'vue'
+import { streamSse, friendlySseError } from '../utils/sse'
 import { useRouter } from 'vue-router'
 
 const router = useRouter()
@@ -71,7 +75,7 @@ const messages = ref([])
 const inputMessage = ref('')
 const isLoading = ref(false)
 const chatId = ref('')
-let sseEmitter = null
+let abortController = null
 
 onMounted(() => {
   chatId.value = generateChatId()
@@ -81,10 +85,14 @@ const generateChatId = () => {
   return 'manus_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9)
 }
 
+const stopGenerating = () => {
+  abortController?.abort()
+}
+
+onUnmounted(stopGenerating)
+
 const goHome = () => {
-  if (sseEmitter) {
-    sseEmitter.close()
-  }
+  stopGenerating()
   router.push('/')
 }
 
@@ -123,107 +131,71 @@ const sendMessage = async () => {
     time: new Date().toLocaleTimeString()
   })
 
-  // 构建消息列表数据
-  const messageList = messages.value.map(msg => ({
-    role: msg.role,
-    content: msg.content
-  }))
-  
-  console.log("---Sending messageList---", messageList)
-
-  // 使用GET请求发送数据
+  abortController = new AbortController()
   try {
-    const response = await fetch(`/api/ai/manus/chat?message=${encodeURIComponent(message)}`)
-
-    if (!response.ok) {
-      throw new Error('Network response was not ok')
-    }
-
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder()
-
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-
-      const chunk = decoder.decode(value)
-      console.log("---Received chunk---", chunk)
-
-      // 处理SSE格式
-      const lines = chunk
-        .split('\n')
-        .map(line => line.replace(/^data:/, '').trim())
-        .filter(line => line)
-
-      lines.forEach(line => {
-        try {
-          const data = JSON.parse(line)
-          console.log("---Parsed data---", data)
-
-          if (data.content) {
-            // 区分思考消息和真正的回复
-            if (data.content.includes('思考完成') || data.content.includes('Step ')) {
-              // 这是思考过程
-              messages.value[aiMsgIndex].thought += data.content + '<br>'
-            } else {
-              // 这是真正的回复
-              messages.value[aiMsgIndex].content += data.content
-            }
-          } else if (data.messageList) {
-            // 处理后端发送的消息列表
-            console.log("---Received messageList---", data.messageList)
-            // 清空当前AI消息
-            messages.value[aiMsgIndex].content = ''
-            // 从消息列表中提取AI的最终回复
-            const aiMessages = data.messageList.filter(msg => msg.role === 'assistant' || msg.role === 'AI' || msg.messageType === 'ASSISTANT')
-            if (aiMessages.length > 0) {
-              const finalResponse = aiMessages[aiMessages.length - 1].content || aiMessages[aiMessages.length - 1].text
-              // 处理格式
-              const processedResponse = finalResponse
-                .replace(/\n/g, '<br>')
-                .replace(/^\s*•\s*/gm, '<span style="display: block; margin-left: 20px;">• </span>')
-                .replace(/^\s*✓\s*/gm, '<span style="display: block; margin-left: 20px;">✓ </span>')
-              messages.value[aiMsgIndex].content = processedResponse
-            }
-          } else if (Array.isArray(data)) {
-            // 处理直接返回的消息数组
-            console.log("---Received message array---", data)
-            // 清空当前AI消息
-            messages.value[aiMsgIndex].content = ''
-            // 从消息数组中提取AI的最终回复
-            const aiMessages = data.filter(msg => msg.role === 'assistant' || msg.role === 'AI' || msg.messageType === 'ASSISTANT')
-            if (aiMessages.length > 0) {
-              const finalResponse = aiMessages[aiMessages.length - 1].content || aiMessages[aiMessages.length - 1].text
-              // 处理格式
-              const processedResponse = finalResponse
-                .replace(/\n/g, '<br>')
-                .replace(/^\s*•\s*/gm, '<span style="display: block; margin-left: 20px;">• </span>')
-                .replace(/^\s*✓\s*/gm, '<span style="display: block; margin-left: 20px;">✓ </span>')
-              messages.value[aiMsgIndex].content = processedResponse
-            }
-          }
-        } catch (e) {
-          // 处理非JSON格式的SSE数据
-          if (line.includes('思考完成') || line.includes('Step ')) {
-            // 这是思考过程
-            messages.value[aiMsgIndex].thought += line + '<br>'
-          } else {
-            // 这是真正的回复
-            const processedLine = line
-              .replace(/\n/g, '<br>')
-              .replace(/^\s*•\s*/gm, '<span style="display: block; margin-left: 20px;">• </span>')
-              .replace(/^\s*✓\s*/gm, '<span style="display: block; margin-left: 20px;">✓ </span>')
-            messages.value[aiMsgIndex].content += processedLine
-          }
-        }
+    // streamSse 负责增量解析 SSE、HTTP 错误检查、空闲超时与取消；
+    // 每条 data 载荷完整到达后才处理，JSON 不会再被网络 chunk 截断
+    await streamSse(`/api/ai/manus/chat?message=${encodeURIComponent(message)}`, {
+      signal: abortController.signal,
+      onData: (line) => {
+        if (!line) return
+        handleDataLine(line, aiMsgIndex)
         scrollToBottom()
-      })
+      }
+    })
+    if (!messages.value[aiMsgIndex].content && !messages.value[aiMsgIndex].thought) {
+      messages.value[aiMsgIndex].content = '后端没有返回内容，请稍后重试。'
     }
   } catch (error) {
-    console.error('Error:', error)
-    messages.value[aiMsgIndex].content = '抱歉，发生了错误，请稍后重试。'
+    const tip = friendlySseError(error)
+    messages.value[aiMsgIndex].content = messages.value[aiMsgIndex].content
+      ? `${messages.value[aiMsgIndex].content}<br><em>${tip}</em>`
+      : tip
   } finally {
     isLoading.value = false
+    abortController = null
+    scrollToBottom()
+  }
+}
+
+const formatReply = (text) => text
+  .replace(/\n/g, '<br>')
+  .replace(/^\s*•\s*/gm, '<span style="display: block; margin-left: 20px;">• </span>')
+  .replace(/^\s*✓\s*/gm, '<span style="display: block; margin-left: 20px;">✓ </span>')
+
+// 从消息数组中提取最后一条 AI 回复（后端有时整包返回 messageList）
+const extractFinalReply = (list) => {
+  const aiMessages = list.filter(msg => msg.role === 'assistant' || msg.role === 'AI' || msg.messageType === 'ASSISTANT')
+  if (aiMessages.length === 0) return null
+  const last = aiMessages[aiMessages.length - 1]
+  return last.content || last.text || null
+}
+
+const handleDataLine = (line, aiMsgIndex) => {
+  let data
+  try {
+    data = JSON.parse(line)
+  } catch {
+    // 非 JSON 的纯文本载荷：区分思考过程与正式回复
+    if (line.includes('思考完成') || line.includes('Step ')) {
+      messages.value[aiMsgIndex].thought += line + '<br>'
+    } else {
+      messages.value[aiMsgIndex].content += formatReply(line)
+    }
+    return
+  }
+  if (typeof data?.content === 'string' && data.content) {
+    if (data.content.includes('思考完成') || data.content.includes('Step ')) {
+      messages.value[aiMsgIndex].thought += data.content + '<br>'
+    } else {
+      messages.value[aiMsgIndex].content += formatReply(data.content)
+    }
+  } else if (Array.isArray(data?.messageList)) {
+    const finalReply = extractFinalReply(data.messageList)
+    if (finalReply) messages.value[aiMsgIndex].content = formatReply(finalReply)
+  } else if (Array.isArray(data)) {
+    const finalReply = extractFinalReply(data)
+    if (finalReply) messages.value[aiMsgIndex].content = formatReply(finalReply)
   }
 }
 </script>
@@ -460,6 +432,10 @@ const sendMessage = async () => {
 
 .send-btn:hover:not(:disabled) {
   transform: scale(1.05);
+}
+
+.stop-btn {
+  background: #757575;
 }
 
 .send-btn:disabled {
